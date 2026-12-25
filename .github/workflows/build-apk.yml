@@ -1,6 +1,6 @@
 name: Build Stickman Multiple APK
 
-on:
+'on':
   workflow_dispatch:
 
 permissions:
@@ -8,66 +8,142 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4G
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+
     steps:
-      - name: Download this game repository
-        uses: actions/checkout@v4
+      - name: Checkout Stickman Multiple game
+        uses: actions/checkout@v7
         with:
           path: game-source
 
-      - name: Download official LÖVE Android source (12.0 branch)
-        uses: actions/checkout@v4
+      - name: Checkout official LÖVE Android source
+        uses: actions/checkout@v7
         with:
           repository: love2d/love-android
           ref: main
           submodules: recursive
           path: love-android
 
-      - name: Install Java 17
-        uses: actions/setup-java@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
           cache-dependency-path: love-android/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          cmake --version
+          ninja --version
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
         with:
+          cmdline-tools-version: 15859902
           packages: platform-tools
 
-      - name: Install Android build components for current LÖVE Android source
+      - name: Install Android SDK 37.0 and required NDK
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager \
-            "platforms;android-37" \
-            "ndk;30.0.16248370" \
-            "cmake;3.22.1"
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
+          set -euo pipefail
 
-      - name: Embed game and set app information
+          echo "Checking Android SDK package IDs using the preview channel..."
+          sdkmanager --list --channel=3 | tee /tmp/android-sdk-packages.txt
+
+          for package in \
+            'platforms;android-37.0' \
+            'build-tools;37.0.0' \
+            'ndk;30.0.16248370'; do
+            if ! grep -Fq "$package" /tmp/android-sdk-packages.txt; then
+              echo "ERROR: Android SDK package not listed: $package"
+              exit 1
+            fi
+          done
+
+          sdkmanager --channel=3 --install \
+            'platforms;android-37.0' \
+            'build-tools;37.0.0' \
+            'ndk;30.0.16248370'
+
+      - name: Validate uploaded LÖVE game archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s game-source/game.love
+          python3 - <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          game = Path('game-source/game.love')
+          try:
+              with zipfile.ZipFile(game) as archive:
+                  bad_file = archive.testzip()
+                  if bad_file:
+                      raise SystemExit(f'Corrupt file inside game.love: {bad_file}')
+                  files = set(archive.namelist())
+                  required = {'main.lua', 'conf.lua'}
+                  missing = required - files
+                  if missing:
+                      raise SystemExit('Missing root game file(s): ' + ', '.join(sorted(missing)))
+                  print(f'Archive OK: {len(files)} entries; main.lua and conf.lua are at archive root.')
+          except zipfile.BadZipFile:
+              raise SystemExit('game.love is not a valid ZIP-based LÖVE archive.')
+          PY
+
+      - name: Embed game and configure Android app identity
         env:
           BUILD_NUMBER: ${{ github.run_number }}
+        shell: bash
         run: |
-          set -e
-          test -s game-source/game.love
+          set -euo pipefail
+
           mkdir -p love-android/app/src/embed/assets
           cp game-source/game.love love-android/app/src/embed/assets/game.love
 
-          cd love-android
-          sed -i 's|^app.name=.*|app.name=Stickman Multiple|' gradle.properties
-          sed -i 's|^app.application_id=.*|app.application_id=com.stickmanmultiple.game|' gradle.properties
-          sed -i "s|^app.version_code=.*|app.version_code=${BUILD_NUMBER}|" gradle.properties
-          sed -i "s|^app.version_name=.*|app.version_name=1.0.${BUILD_NUMBER}|" gradle.properties
-          sed -i 's|^app.orientation=.*|app.orientation=landscape|' gradle.properties
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          properties = Path('love-android/gradle.properties')
+          content = properties.read_text(encoding='utf-8')
+          build_number = os.environ['BUILD_NUMBER']
+          updates = {
+              'app.name': 'Stickman Multiple',
+              'app.application_id': 'com.stickmanmultiple.game',
+              'app.orientation': 'landscape',
+              'app.version_code': build_number,
+              'app.version_name': f'1.0.{build_number}',
+          }
+
+          for key, value in updates.items():
+              pattern = rf'(?m)^{re.escape(key)}=.*$'
+              if not re.search(pattern, content):
+                  raise SystemExit(f'Required Gradle property not found: {key}')
+              content = re.sub(pattern, lambda _match, k=key, v=value: f'{k}={v}', content)
+
+          properties.write_text(content, encoding='utf-8')
+          print('Configured app name, package ID, version, and landscape orientation.')
+          PY
 
       - name: Build installable debug APK
         working-directory: love-android
-        run: ./gradlew --no-daemon assembleEmbedNoRecordDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:assembleEmbedNoRecordDebug
 
-      - name: Upload APK file
-        uses: actions/upload-artifact@v4
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
         with:
           name: Stickman-Multiple-APK
           path: love-android/app/build/outputs/apk/embedNoRecord/debug/*.apk
